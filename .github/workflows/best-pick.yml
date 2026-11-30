@@ -27,6 +27,13 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
+      # The smart short needs a year of NSE daily files (~250); keep them between runs so each morning fetches only the new one.
+      - name: Keep NSE daily files between runs
+        uses: actions/cache@v4
+        with:
+          path: data/cache
+          key: nse-cache-${{ github.run_id }}
+          restore-keys: nse-cache-
       - run: node best-pick.mjs
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
