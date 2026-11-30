@@ -18,7 +18,7 @@ const pct = (v) => `${v >= 0 ? '+' : ''}${(v * 100).toFixed(2)}%`;
 
 const mk = read('market-2021.json');
 const ND = mk.days.length;
-const endMonth = VALIDATE ?? addM(mk.days.at(-1).slice(0, 7), 1); // train on months [endMonth-24, endMonth)
+const endMonth = VALIDATE ?? process.env.END_MONTH ?? addM(mk.days.at(-1).slice(0, 7), 1); // train on months [endMonth-24, endMonth)
 const fromMonth = addM(endMonth, -MONTHS);
 console.log(`Data ${mk.days[0]}..${mk.days.at(-1)}. Training on ${fromMonth}..${addM(endMonth, -1)}${VALIDATE ? `, checking ${VALIDATE}` : ''}.`);
 
@@ -128,8 +128,9 @@ const model = { kind: 'short-ranker', trainedOn: `${fromMonth}..${mk.days.findLa
 console.log(`Trained in ${((Date.now() - t0) / 1000).toFixed(0)} s.`);
 
 if (!VALIDATE) {
-  fs.writeFileSync(new URL('./data/short-ranker-model.json', import.meta.url), JSON.stringify(model));
-  console.log(`Saved data/short-ranker-model.json (${model.trees.length} trees, trained on ${model.trainedOn}).`);
+  const file = process.env.END_MONTH ? `./data/research/short-model-${process.env.END_MONTH}.json` : './data/short-ranker-model.json'; // END_MONTH: an older model for tests
+  fs.writeFileSync(new URL(file, import.meta.url), JSON.stringify(model));
+  console.log(`Saved ${file} (${model.trees.length} trees, trained on ${model.trainedOn}).`);
 } else {
   // ---- check month: top 3 shorts a day, compared with research 51's picks ----
   const byDay = new Map();

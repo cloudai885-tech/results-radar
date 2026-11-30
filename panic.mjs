@@ -183,10 +183,19 @@ if (high.length) {
 if (!SIM) {
   try {
     const earlyAt = new Date().toISOString(), early = await preOpenSnapshot();
+    // Dec 2026: also 9:05:30 .. 9:08:00, to measure how close each moment's price is to the real open (the smart short
+    // decides at 9:07:00 - research/56 found ~9:04 prices far too high to decide on)
+    const secsNow = () => nowMins() * 60 + ist().getUTCSeconds();
+    const mid = [];
+    for (const t of [545 * 60 + 30, 546 * 60 + 30, 547 * 60, 547 * 60 + 30, 548 * 60]) {
+      if (secsNow() > t + 20) continue;
+      while (secsNow() < t) await sleep(1000);
+      mid.push({ at: new Date().toISOString(), book: await preOpenSnapshot().catch(() => ({})) });
+    }
     while (nowMins() < 9 * 60 + 12 || (nowMins() === 9 * 60 + 12 && ist().getUTCSeconds() < 30)) await sleep(5000); // 9:12:30: since Sep 7 2026 NSE matches 9:10-9:12
     const finalAt = new Date().toISOString(), final = await preOpenSnapshot();
     fs.mkdirSync('data/preopen', { recursive: true });
-    fs.writeFileSync(`data/preopen/${today}.json`, JSON.stringify({ early: { at: earlyAt, book: early }, final: { at: finalAt, book: final } }));
+    fs.writeFileSync(`data/preopen/${today}.json`, JSON.stringify({ early: { at: earlyAt, book: early }, mid, final: { at: finalAt, book: final } }));
     console.log(`Saved pre-open book: ${Object.keys(final).length} stocks.`);
   } catch (e) { console.log(`Pre-open book not saved: ${e.message}`); }
 }

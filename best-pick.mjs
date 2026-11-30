@@ -28,9 +28,11 @@
 //      on 33 clues known before 9:15 and picks the ones most likely to slide from the open to the close - mostly small
 //      stocks whose opening auction overshoots by 2-5%. May-Nov 2026 on real 1-minute bars, 0.4% costs: +1.36% a trade,
 //      72% won, a trade on 139 of 139 days, every month positive. ONLY at the auction price: sold at 9:16 it is +0.70%.
-//      10% emergency stop (+1.28% with it), no target, buy back at 3:15 pm. ASM/GSM stocks skipped (brokers often block
-//      intraday shorts there). Sell limit = the lowest open at which the model would still rank it in the top 5.
-//      Keep each small (~Rs 25k): the edge lives in thin opening auctions.
+//      10% emergency stop (+1.28% with it), kept 1% below the upper circuit; no target, buy back at 3:15 pm. Skipped:
+//      ASM/GSM/ESM stocks (brokers often block intraday shorts there) and anything not EQ in TODAY's NSE list (T2T).
+//      Sell limit = the lowest open at which the model would still rank it in the top 5.
+//      Sent in its OWN message at 9:07:00 on fresh pre-open prices (research/56: decided on ~9:04 prices only 4 of 21
+//      orders filled; on final prices 19 of 20). Size: max Rs 25k and max 0.1% of the stock's daily turnover.
 // At ~9:12:40 (auction done) a second message gives the EXACT stop/target from the real opening price and says who was
 // filled - the 9:05 price can be far from the open (Nov 20: E2E Rs 481 at 9:05, opened Rs 488).
 // T2T stocks (series BE) are never picked: they cannot be sold the same day (Nov 18 2026, HFCL).
@@ -44,7 +46,7 @@
 //                                -2% from yesterday's close, so a stock that bounces back more than that before the open is not bought;
 //                                Gap & Go / news: never above the top of the range or the circuit).
 // Also scores yesterday's picks first (5-minute candles) and keeps the record for the app (row 1, news.best).
-import { fetchCached, preOpen, announcements, holidays, etfList, priceBands, buyLimit, toTick } from './src/sources.mjs';
+import { fetchCached, preOpen, announcements, holidays, etfList, priceBands, seriesToday, buyLimit, toTick } from './src/sources.mjs';
 import { categorise } from './research/categories.mjs';
 import { publishNews } from './src/app-publish.mjs';
 import { loadModel, loadHistory, rankShorts, surveillance } from './src/short-ranker-live.mjs';
@@ -52,7 +54,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { z } from 'zod';
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
 
-const RULE = { cost: 0.004, limitAbove: 0.03, marketPanic: -0.012, panicMinCr: 20, panicGap: [-0.05, -0.03], gapGo: [0.05, 0.2], newsGap: [0.05, 0.15], maxPicks: 3, smartStop: 0.1, smartRs: 25000, modelMaxDays: 45 };
+const RULE = { cost: 0.004, limitAbove: 0.03, marketPanic: -0.012, panicMinCr: 20, panicGap: [-0.05, -0.03], gapGo: [0.05, 0.2], newsGap: [0.05, 0.15], maxPicks: 3, smartStop: 0.1, smartRs: 25000, smartTurnoverShare: 0.001, modelMaxDays: 45 };
 const BAD_NEWS = new Set(['result', 'legal', 'rating', 'fundraise']);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ist = () => new Date(Date.now() + 19800e3);
@@ -140,6 +142,7 @@ if (!DRY && best.date === today && best.sent) { console.log('Already sent today.
 
 // ---- 2. wait for pre-open prices ----
 const SEND_AT = 9 * 3600 + 5 * 60 + 30; // 9:05:30 - order entry closes at a random moment between 9:08 and 9:10
+const SMART_AT = 9 * 3600 + 7 * 60; // 9:07:00 - smart shorts need prices close to the final open (research/56)
 if (!DRY && secs() > 9 * 3600 + 7 * 60 + 30) { console.log('Too late for pre-open today.'); process.exit(0); }
 // liquidity + overnight news while we wait
 const turnover = new Map();
@@ -175,10 +178,19 @@ const atrOf = (s) => { const a = trueRange.get(s); if (!a || a.length < 10) retu
 const nseDay = (() => { const [y, m, d] = today.split('-'); return `${d}-${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][+m - 1]}-${y}`; })();
 // smart short: the model, a year of NSE daily files (cached between runs by the workflow) and the ASM/GSM lists, loaded while we wait
 const sModel = loadModel();
-const sHist = sModel ? await loadHistory(today).catch((e) => { log(`Smart short: history not loaded (${e.message})`); return null; }) : null;
+// a missing NSE file in the middle would silently shift the clues (5/20/60-day moves): no full year up to yesterday -> no smart short today
+const sHist = await (async () => {
+  if (!sModel) return null;
+  const h = await loadHistory(today).catch((e) => { log(`Smart short: history not loaded (${e.message})`); return null; });
+  if (!h) return null;
+  if (h.days.at(-1) !== prevDay(today) || h.failed.length || h.days.length < 250) { log(`Smart short OFF today: NSE history incomplete (last ${h.days.at(-1)}, ${h.days.length} days, NSE failed on ${h.failed.length}: ${h.failed.slice(0, 5).join(', ')})`); return null; }
+  return h;
+})();
 const surv = await surveillance().catch(() => ({ list: new Set(), ok: false }));
+const serToday = await seriesToday().catch(() => null); // today's EQ/BE: a stock moved to T2T overnight is never shorted
+if (!serToday) log('Smart short: today\'s NSE series list NOT read - only yesterday\'s series is checked');
 const modelDays = sModel ? Math.round((Date.now() - Date.parse(sModel.trainedAt)) / 864e5) : null;
-log(sModel ? `Smart short model trained on ${sModel.trainedOn} (${modelDays} days ago); history ${sHist ? `${sHist.days.length} sessions to ${sHist.days.at(-1)}` : 'MISSING'}; ASM/GSM ${surv.ok ? surv.list.size : 'NOT read'}` : 'Smart short: no model file');
+log(sModel ? `Smart short model trained on ${sModel.trainedOn} (${modelDays} days ago); history ${sHist ? `${sHist.days.length} sessions to ${sHist.days.at(-1)}` : 'MISSING'}; ASM/GSM/ESM ${surv.ok ? surv.list.size : 'NOT read'}` : 'Smart short: no model file');
 while (!DRY && secs() < SEND_AT - 8) await sleep(2000);
 // read the newest lists and overnight filings right before deciding (a few seconds)
 const [row, filings] = await Promise.all([appRow(), announcements(prevDay(today), today, 0).catch(() => [])]);
@@ -270,16 +282,6 @@ function choose(pre) {
       why: `locked at the lower circuit yesterday (${pct(h[0].ret)}), now opening ${pct(g)} while the market is ${pct(marketGap)} - trapped sellers usually push it back down` });
   }
   shorts.sort((a, b) => b.cr - a.cr);
-  // 6. smart short: the model's top stocks fill the list after the failed-bounce shorts
-  const smart = [];
-  if (sModel && sHist) {
-    const r = rankShorts({ hist: sHist, model: sModel, today, pre, bands, etfs, filings, categorise, skip: surv.list });
-    r.ranked.slice(0, RULE.maxPicks + 2).forEach((c, k) => {
-      if (shorts.some((x) => x.symbol === c.symbol) || t2t.has(c.symbol)) return;
-      smart.push({ symbol: c.symbol, kind: 'Smart short', side: 'short', score: 70, cr: c.cr, gap: c.gap, iep: c.iep, limit: c.limit, exit: 'fixed', stop: RULE.smartStop, target: null,
-        why: `model's #${k + 1} short today: opening ${pct(c.gap)} (market ${pct(marketGap)}), trades ~₹${c.cr < 10 ? c.cr.toFixed(1) : Math.round(c.cr)} cr a day - stocks like this usually slide back from the open (tested +1.4% a trade, 72% won)` });
-    });
-  }
   // 3. strong news (Claude-graded morning list)
   const np = row.news?.picks?.date === today ? row.news.picks : null;
   for (const w of np?.watch ?? []) {
@@ -289,7 +291,7 @@ function choose(pre) {
   }
   const seen = new Set();
   const ranked = cands.sort((a, b) => b.score - a.score).filter((c) => !seen.has(c.symbol) && seen.add(c.symbol));
-  return { marketGap, ranked, shorts: [...shorts.slice(0, RULE.maxPicks + 2), ...smart] };
+  return { marketGap, ranked, shorts: shorts.slice(0, RULE.maxPicks + 2) };
 }
 // Only the top level present goes out (up to 3): very strong = Panic rebound HIGH / Gap & Go (85+), then strong news (70+),
 // then bounce-back (60+, half money) on days with nothing else.
@@ -323,7 +325,10 @@ async function claudeCheck(c) {
 let pre = await freshPreOpen();
 if (!pre) { await notify('TODAY: no pre-open prices', 'Could not read pre-open prices from NSE (holiday, or NSE not answering). No pick today.', 'default', 'warning'); process.exit(0); }
 let { marketGap, ranked, shorts: shortCands } = choose(pre);
-const checks = new Map(await Promise.all([...pickFrom(ranked).slice(0, RULE.maxPicks + 2), ...shortCands].map(async (c) => [c.symbol, await claudeCheck(c)])));
+// smart short candidates now (final list comes at 9:07): Claude checks the likely ones in advance, there is no time at 9:07
+const smartEarly = sModel && sHist ? rankShorts({ hist: sHist, model: sModel, today, pre, bands, etfs, filings, categorise, skip: surv.list, series: serToday }).ranked.slice(0, 8)
+  .filter((c) => !shortCands.some((x) => x.symbol === c.symbol)).map((c) => ({ symbol: c.symbol, kind: 'Smart short', side: 'short', why: `opening ${pct(c.gap)}; a model expects it to slide back during the day` })) : [];
+const checks = new Map(await Promise.all([...pickFrom(ranked).slice(0, RULE.maxPicks + 2), ...shortCands, ...smartEarly].map(async (c) => [c.symbol, await claudeCheck(c)])));
 const avoided = [...checks].filter(([, v]) => v.verdict === 'AVOID');
 const picks = pickFrom(ranked).filter((c) => checks.get(c.symbol)?.verdict !== 'AVOID').slice(0, RULE.maxPicks);
 const shortPicks = shortCands.filter((c) => checks.get(c.symbol)?.verdict !== 'AVOID').slice(0, RULE.maxPicks);
@@ -342,7 +347,7 @@ const out = best.picks, outS = best.shorts;
 const avoidNote = avoided.length ? `\n\nClaude removed: ${avoided.map(([s, v]) => `${s} (${v.reason})`).join('; ')}` : '';
 const smallBand = (s) => { const b = bands.get(s); return b != null && b <= 0.05 ? b : null; };
 const buyBlock = (p, i) => `${i + 1}. ${p.symbol} - ${p.kind}\n   ${p.why}\n   Claude check: ${p.check}\n   BUY: limit ₹${p.limit} in pre-open NOW${p.level === 1 ? ' (HALF your usual money; only in pre-open, never after 9:15)' : ''}${smallBand(p.symbol) ? `\n   ⚠ ${Math.round(smallBand(p.symbol) * 100)}% circuit stock: it can lock at the lower circuit (₹${round(p.iep / (1 + p.gap) * (1 - smallBand(p.symbol)))}) and then you cannot sell that day` : ''}\n   SELL ${p.sell}${p.atr ? `\n   (levels fit this stock: it usually moves ~${(p.atr * 100).toFixed(1)}% a day, so stop -${(p.stop * 100).toFixed(1)}%, target +${(p.target * 100).toFixed(1)}%)` : ''}`;
-const shortBlock = (p, i) => `S${i + 1}. ${p.symbol} - ${p.kind === 'Smart short' ? 'SMART SHORT' : 'SHORT'} (sell first, buy back today)\n   ${p.why}\n   Claude check: ${p.check}\n   SELL (Intraday): limit ₹${p.limit} in pre-open NOW - it only fills if the stock opens at ₹${p.limit} or higher${p.kind === 'Smart short' ? `\n   Keep it small: about ₹${RULE.smartRs.toLocaleString('en-IN')} (qty ${Math.max(1, Math.floor(RULE.smartRs / p.iep))}). Pre-open ONLY - after 9:15 most of the edge is gone.` : ''}\n   The moment it fills: STOP-LOSS MARKET BUY ${Math.round(p.stop * 100)}% above your sell price (₹${p.stopPrice} at today's pre-open price)${smallBand(p.symbol) ? `\n   ⚠ ${Math.round(smallBand(p.symbol) * 100)}% circuit stock (upper circuit ₹${round(p.iep / (1 + p.gap) * (1 + smallBand(p.symbol)))}): the stop MUST be in place - locked at the upper circuit you cannot buy back` : ''}\n   ${p.target ? `BUY BACK ${Math.round(p.target * 100)}% below your sell price (₹${p.targetPrice}), else by 3:15 pm` : 'No target: BUY BACK at 3:15 pm (the slide usually takes the whole day)'}. Never hold a short overnight. Full step-by-step guide: in the app.`;
+const shortBlock = (p, i) => `S${i + 1}. ${p.symbol} - SHORT (sell first, buy back today)\n   ${p.why}\n   Claude check: ${p.check}\n   SELL (Intraday): limit ₹${p.limit} in pre-open NOW - it only fills if the stock opens at ₹${p.limit} or higher\n   The moment it fills: STOP-LOSS MARKET BUY ${Math.round(p.stop * 100)}% above your sell price (₹${p.stopPrice} at today's pre-open price)${smallBand(p.symbol) ? `\n   ⚠ ${Math.round(smallBand(p.symbol) * 100)}% circuit stock (upper circuit ₹${round(p.iep / (1 + p.gap) * (1 + smallBand(p.symbol)))}): the stop MUST be in place - locked at the upper circuit you cannot buy back` : ''}\n   ${p.target ? `BUY BACK ${Math.round(p.target * 100)}% below your sell price (₹${p.targetPrice}), else by 3:15 pm` : 'No target: BUY BACK at 3:15 pm (the slide usually takes the whole day)'}. Never hold a short overnight. Full step-by-step guide: in the app.`;
 const modelNote = sModel && modelDays > RULE.modelMaxDays ? `\n\n⚠ Smart short model is ${modelDays} days old - retrain it (train-short-ranker.mjs).` : '';
 if (out.length || outS.length) {
   const title = out.length && outS.length ? `TODAY: BUY ${out.map((p) => p.symbol).join(', ')} · SHORT ${outS.map((p) => p.symbol).join(', ')} (before 9:08)`
@@ -351,13 +356,43 @@ if (out.length || outS.length) {
   if (out.length) parts.push(out.map(buyBlock).join('\n\n'));
   if (outS.length) parts.push(`${out.length ? '' : 'No buy today. '}SHORT${outS.length > 1 ? 'S' : ''}:\n${outS.map(shortBlock).join('\n\n')}`);
   await notify(title, parts.join('\n\n') +
-    `\n\n${(() => { const n = out.length + outS.filter((p) => p.kind !== 'Smart short').length; return n > 1 ? `Split your money equally (${n} trades${outS.some((p) => p.kind === 'Smart short') ? ', smart shorts ~₹' + RULE.smartRs.toLocaleString('en-IN') + ' each on top' : ''}). ` : ''; })()}Intraday only. Place LIMIT orders before 9:08 (after 9:05 NSE takes only limit orders). The limit is the protection: if the price moves out of range before the open, the order simply does not fill - no cancel needed. The ₹ levels above use the pre-open price; the EXACT levels from the real opening price come at about 9:13. Not filled by 9:15? Cancel the order - never trade later.${avoidNote}${modelNote}`, 'urgent', 'rocket');
+    `\n\n${out.length + outS.length > 1 ? `Split your money equally (${out.length + outS.length} trades). ` : ''}Intraday only. Place LIMIT orders before 9:08 (after 9:05 NSE takes only limit orders). The limit is the protection: if the price moves out of range before the open, the order simply does not fill - no cancel needed. The ₹ levels above use the pre-open price; the EXACT levels from the real opening price come at about 9:13. Not filled by 9:15? Cancel the order - never trade later.${avoidNote}${modelNote}`, 'urgent', 'rocket');
 } else if (TEST && ranked.length + [...pre.keys()].length) {
   const sample = [...pre.entries()].filter(([s]) => (cr.get(s) ?? 0) >= 20).map(([s, q]) => ({ symbol: s, kind: 'test', why: `opened ${pct(q.iep / q.prevClose - 1)} today`, g: q.iep / q.prevClose - 1 })).sort((a, b) => b.g - a.g)[0];
   const v = sample ? await claudeCheck(sample) : null;
   await notify('NO BUY TODAY (test)', `Nothing strong in today's pre-open (market ${pct(marketGap)}).\nClaude check test on ${sample?.symbol}: ${v?.verdict} - ${v?.reason}`, 'default', 'zzz');
 } else {
-  await notify('NO BUY TODAY', `Nothing strong this morning (market opening ${pct(marketGap)}). Not trading is the winning move today - forced trades lost money in testing.\nDuring the day the live radar may still send BUY NOW on fresh news.${avoidNote}`, 'default', 'zzz');
+  await notify('NO BUY TODAY', `Nothing strong this morning (market opening ${pct(marketGap)}). Not trading is the winning move today - forced trades lost money in testing.${sModel && sHist ? '\nSMART SHORTS come in a separate message at about 9:07.' : ''}\nDuring the day the live radar may still send BUY NOW on fresh news.${avoidNote}`, 'default', 'zzz');
+}
+
+// ---- 5b. SMART SHORT at 9:07:00 on FRESH pre-open prices, its own message (research/56, Nov 18-27 2026 pre-open books:
+//          decided on the ~9:04 prices only 4 of 21 orders filled - early prices are inflated, so the model picked the
+//          wrong stocks; decided on the final prices 19 of 20 filled, +1.16% a trade). Order entry closes at a random
+//          moment between 9:08 and 9:10, so 9:07:00 leaves about a minute to place the orders.
+//          Size: max ₹25k AND max 0.1% of the stock's usual daily turnover - these opening auctions are thin (KESORAMIND
+//          traded ₹0.5 lakh in its whole 9:15 minute on Nov 27); a bigger order moves the price against you. ----
+if (sModel && sHist) {
+  while (!DRY && secs() < SMART_AT) await sleep(500);
+  const pre2 = DRY ? pre : (await preOpen(0).catch(() => null)) ?? pre;
+  const taken = new Set([...best.picks, ...best.shorts].map((p) => p.symbol));
+  const r = rankShorts({ hist: sHist, model: sModel, today, pre: pre2, bands, etfs, filings, categorise, skip: new Set([...surv.list, ...avoided.map(([s]) => s)]), series: serToday });
+  const smart = [];
+  for (const c of r.ranked) {
+    if (smart.length >= RULE.maxPicks) break;
+    if (taken.has(c.symbol) || t2t.has(c.symbol)) continue;
+    const qty = Math.floor(Math.min(RULE.smartRs, c.cr * 1e7 * RULE.smartTurnoverShare) / c.iep);
+    if (qty < 1) continue;
+    smart.push({ symbol: c.symbol, kind: 'Smart short', side: 'short', score: 70, gap: c.gap, iep: c.iep, limit: c.limit, exit: 'fixed', stop: c.stopPct, target: null, qty,
+      check: checks.get(c.symbol)?.reason ?? 'not checked (new at 9:07)', level: 2, ...levels({ side: 'short', stop: c.stopPct, target: null }, c.iep),
+      why: `model's #${smart.length + 1} short today: opening ${pct(c.gap)} (market ${pct(r.marketGap)}), trades ~₹${c.cr < 10 ? c.cr.toFixed(1) : Math.round(c.cr)} cr a day - stocks that open like this usually slide back during the day` });
+  }
+  log(`9:07 smart shorts: ${smart.map((p) => `${p.symbol} gap ${pct(p.gap)} limit ${p.limit} qty ${p.qty}`).join(', ') || 'none'}`);
+  if (smart.length) {
+    best.shorts.push(...smart); await publish();
+    const block = (p, i) => `${i + 1}. ${p.symbol} - SMART SHORT (sell first, buy back today)\n   ${p.why}\n   Claude check: ${p.check}\n   SELL (Intraday) qty ${p.qty} (about ₹${Math.round(p.qty * p.iep).toLocaleString('en-IN')}): LIMIT ₹${p.limit} NOW - fills only if it opens at ₹${p.limit} or higher\n   When it fills: STOP-LOSS MARKET BUY at ₹${p.stopPrice} (+${(p.stop * 100).toFixed(1)}%${p.stop < RULE.smartStop ? ', kept below the upper circuit' : ''})\n   No target: BUY BACK at 3:15 pm. Never hold a short overnight.`;
+    await notify(`SMART SHORT: ${smart.map((p) => p.symbol).join(', ')} - place NOW (before 9:08)`,
+      `${smart.map(block).join('\n\n')}\n\nDo NOT make them bigger: these stocks' opening auctions are small and a big order moves the price against you. Only in pre-open: not filled by 9:15 -> cancel, never sell later (after 9:15 most of the edge is gone). Tested May-Nov 2026: +1.3% a trade, ~3 in 4 won, red days happen.${modelNote}`, 'urgent', 'chart_with_downwards_trend');
+  }
 }
 
 // ---- 6. ~9:12:40, auction done: EXACT levels from the real opening price (the 9:05 price can move a lot - Nov 20 E2E

@@ -19,12 +19,12 @@ export function loadModel() {
 export async function loadHistory(today, sessions = 252) {
   const isos = [];
   for (let d = new Date(Date.parse(today) - 864e5); isos.length < sessions * 1.12 + 10; d = new Date(+d - 864e5)) if (d.getUTCDay() % 6) isos.push(isoOf(d));
-  const files = new Map();
+  const files = new Map(), failed = []; // failed = NSE did not answer (a holiday answers 404 or another day's file)
   let next = 0;
   await Promise.all([...Array(6)].map(async () => {
     while (next < isos.length) {
       const iso = isos[next++]; const [y, m, dd] = iso.split('-');
-      const csv = await fetchCached(`https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_${dd}${m}${y}.csv`, { ttlHours: 1e7, attempts: 3 }).catch(() => null);
+      const csv = await fetchCached(`https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_${dd}${m}${y}.csv`, { ttlHours: 1e7, attempts: 3 }).catch(() => { failed.push(iso); return null; });
       if (csv?.startsWith('SYMBOL')) files.set(iso, csv);
     }
   }));
@@ -46,21 +46,22 @@ export async function loadHistory(today, sessions = 252) {
   const keep = days.length - sessions; // trim to the newest `sessions` days, re-number
   if (keep > 0) { days.splice(0, keep); for (const s of Object.keys(stocks)) stocks[s] = stocks[s].filter((r) => r[0] >= keep).map((r) => [r[0] - keep, ...r.slice(1)]); }
   const [nb, vb] = await Promise.all([dailyBars('^NSEI', '2y', 6), dailyBars('^INDIAVIX', '2y', 6)]);
-  return { days, stocks, eq, be, nifty: (nb ?? []).map((b) => [b.date, b.close]), vix: (vb ?? []).map((b) => [b.date, b.close]) };
+  return { days, stocks, eq, be, failed: failed.filter((d) => d >= days[0]).sort(), nifty: (nb ?? []).map((b) => [b.date, b.close]), vix: (vb ?? []).map((b) => [b.date, b.close]) };
 }
 
-// NSE surveillance lists (ASM / GSM): brokers often refuse intraday shorts there, so those are skipped.
+// NSE surveillance lists (ASM / GSM / ESM): brokers often refuse intraday shorts there (100% margin), so those are skipped.
 export async function surveillance() {
   const out = new Set();
-  const a = await nseJson('reportASM', 2).catch(() => null), g = await nseJson('reportGSM', 2).catch(() => null);
-  for (const x of [...(a?.longterm?.data ?? []), ...(a?.shortterm?.data ?? []), ...(Array.isArray(g) ? g : [])]) if (x.symbol) out.add(x.symbol);
-  return { list: out, ok: !!(a && g) };
+  const [a, g, e] = await Promise.all(['reportASM', 'reportGSM', 'reportESM'].map((p) => nseJson(p, 2).catch(() => null)));
+  for (const x of [...(a?.longterm?.data ?? []), ...(a?.shortterm?.data ?? []), ...(Array.isArray(g) ? g : []), ...(Array.isArray(e) ? e : [])]) if (x.symbol) out.add(x.symbol);
+  return { list: out, ok: !!(a && g && e) };
 }
 
 // filings: NSE announcements since yesterday; categorise: research/categories.mjs. Results filed after yesterday 15:30 = 1.
 const anTime = (s) => { const m = /(\d{2})-(\w{3})-(\d{4}) (\d{2}):(\d{2})/.exec(s ?? ''); return m ? `${m[3]}-${MON[m[2]]}-${m[1]} ${m[4]}:${m[5]}` : null; };
 
-export function rankShorts({ hist, model, today, pre, bands, etfs, filings, categorise, skip = new Set() }) {
+// series: today's NSE series (seriesToday()); a stock that is not EQ today is never shorted (T2T moves happen overnight).
+export function rankShorts({ hist, model, today, pre, bands, etfs, filings, categorise, skip = new Set(), series = null }) {
   const yday = hist.days.at(-1), iT = hist.days.length;
   const days = [...hist.days, today];
   const stocks = {};
@@ -79,7 +80,7 @@ export function rankShorts({ hist, model, today, pre, bands, etfs, filings, cate
   const ctx = { days, ...ctxM, NI: niftyContext(days, hist.nifty, hist.vix), bands, t2t: (i, s) => i === iT && hist.be.has(s), results: (i, s) => (results.has(s) ? 1 : 0) };
   const ranked = [];
   for (const [s, R] of Object.entries(stocks)) {
-    if (etfs.has(s) || NOT_STOCK.test(s) || skip.has(s)) continue;
+    if (etfs.has(s) || NOT_STOCK.test(s) || skip.has(s) || (series && !series.get(s)?.has('EQ'))) continue;
     const row = featureRow(s, R, R.length - 1, ctx); if (!row) continue;
     if (!shortAllowed({ pc: row.pc, o: row.o, band: row.band, eq: hist.eq.has(s) })) continue;
     ranked.push({ symbol: s, score: predict(model, row.f), iep: row.o, prevClose: row.pc, gap: row.o / row.pc - 1, cr: row.cr, band: row.band, R, f: row.f });
@@ -100,6 +101,10 @@ export function rankShorts({ hist, model, today, pre, bands, etfs, filings, cate
       lim = o;
     }
     c.limit = toTick(lim, 'ceil');
+    // stop: +10%, but never at/above the upper circuit - locked there, a short cannot be bought back (exchange auction
+    // penalty). 1% below the circuit instead (May-Nov 2026: 15 of 415 picks touched it; +1.28% -> +1.24% a trade).
+    const uc = c.band != null ? c.prevClose * (1 + c.band) : Infinity;
+    c.stopPct = Math.max(0.02, Math.min(0.1, (uc * 0.99) / c.iep - 1));
   }
   for (const c of ranked) { delete c.R; delete c.f; }
   return { ranked, marketGap: ctxM.mGap[iT], results: results.size };

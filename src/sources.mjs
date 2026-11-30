@@ -143,7 +143,7 @@ export async function announcements(fromIso, toIso, ttlHours = 0.25) {
 // Pre-open session (9:00-9:08): expected opening price (IEP) and previous close for every stock.
 export async function preOpen(ttlHours = 0.05) {
   const j = await nseJson('market-data-pre-open?key=ALL', ttlHours);
-  return new Map((j?.data ?? []).map((r) => [r.metadata.symbol, { iep: r.metadata.iep, prevClose: r.metadata.previousClose, time: r.detail?.preOpenMarket?.lastUpdateTime ?? '' }]));
+  return new Map((j?.data ?? []).map((r) => [r.metadata.symbol, { iep: r.metadata.iep, prevClose: r.metadata.previousClose, q: r.metadata.finalQuantity ?? 0, time: r.detail?.preOpenMarket?.lastUpdateTime ?? '' }]));
 }
 
 // The whole pre-open book for research: buy/sell quantities waiting at the auction, per stock (price ladder left out to keep it small).
@@ -302,6 +302,16 @@ export async function priceBands(ttlHours = 12) {
     bands.set(m[1], m[3] === 'No Band' ? null : Number(m[3]) / 100);
   }
   return bands;
+}
+
+// TODAY's series from the same NSE list (symbol -> Set of series). A stock can move EQ -> BE (T2T) overnight; yesterday's
+// bhavcopy would still say EQ, and a T2T stock cannot be shorted intraday. null if the list could not be read.
+export async function seriesToday(ttlHours = 12) {
+  const body = await fetchCached('https://nsearchives.nseindia.com/content/equities/sec_list.csv', { ttlHours, attempts: 3 }).catch(() => null);
+  if (!body?.startsWith('Symbol')) return null;
+  const out = new Map();
+  for (const line of body.split(/\r?\n/).slice(1)) { const [s, ser] = line.split(','); if (s && ser) (out.get(s) ?? out.set(s, new Set()).get(s)).add(ser.trim()); }
+  return out;
 }
 
 // NSE price step: 1 paisa below Rs 250, 5 paise above (seen in the bhavcopy: most prices under Rs 250 are not multiples
