@@ -252,19 +252,19 @@ function renderNews() {
     `fell ${pct(x.yRet ?? 0)} yesterday`, `<b class="neg">${esc(pct(x.gap))}</b><span>opening</span>`, x.result != null ? pct(x.result) : x.tier === 'high' ? 'HIGH' : 'Watch',
     `<ol class="simple"><li><b>Limit buy ₹${esc(x.limit)}</b><span>in pre-open, before 9:08 am</span></li><li><b>Sell DOWN at ₹${esc(x.stopPrice)}</b><span>-3% stop</span></li>${x.targetPrice ? `<li><b>Sell UP at ₹${esc(x.targetPrice)}</b><span>+7% target</span></li>` : ''}<li><b>Neither? Sell at 3:20 pm</b><span>never hold overnight</span></li></ol>${x.howEnded ? `<p class="note">Ended: ${esc(x.howEnded)}</p>` : ''}`)).join('');
   // 6. scorecard over all paper trades
-  const all = [...(n.best?.history ?? []).flatMap((h) => h.picks.map((x) => ({ d: h.date, symbol: x.symbol, result: x.result, kind: x.kind }))),
+  const all = [...(n.best?.history ?? []).flatMap((h) => h.picks.filter((x) => x.side !== 'short').map((x) => ({ d: h.date, symbol: x.symbol, result: x.result, kind: x.kind }))),
     ...(n.live?.history ?? []).flatMap((h) => h.trades.filter((t) => t.ret != null).map((t) => ({ d: h.date, symbol: t.symbol, result: t.ret, kind: 'live news' }))),
     ...(l?.trades ?? []).filter((t) => t.ret != null).map((t) => ({ d: today, symbol: t.symbol, result: t.ret, kind: 'live news' }))].sort((x, y) => x.d.localeCompare(y.d));
   const won = all.filter((x) => x.result > 0).length, avg = all.length ? all.reduce((s, x) => s + x.result, 0) / all.length : 0;
   // forward test: each strategy's live trades next to what the research expects (research/37-40, after charges)
-  const RESEARCH = { 'Bounce-back': [0.0167, 0.53], 'Short (failed bounce)': [0.0212, 0.67], 'Gap & Go': [0.0029, 0.54], 'Panic rebound': [0.016, null], 'Strong news': [0.012, 0.53] };
+  const RESEARCH = { 'Bounce-back': [0.0167, 0.53], 'Gap & Go': [0.0029, 0.54], 'Panic rebound': [0.016, null], 'Strong news': [0.012, 0.53] };
   const fwd = Object.entries(RESEARCH).map(([k, [ra, rw]]) => {
     const t = all.filter((x) => x.kind === k); if (!t.length) return '';
     const a = t.reduce((s, x) => s + x.result, 0) / t.length, w = t.filter((x) => x.result > 0).length / t.length;
     const verdict = t.length < 20 ? `${20 - t.length} more trades before judging` : a >= ra / 2 ? 'on track ✅' : a > 0 ? 'weaker than research ⚠' : 'losing — rethink ❌';
     return `<div class="track-row"><span><b>${esc(k)}</b> · ${t.length} trades · ${Math.round(w * 100)}% won<br><span style="color:var(--muted)">research: ${pct(ra)} a trade${rw ? `, ${Math.round(rw * 100)}% won` : ''} · ${verdict}</span></span>${plain(a)}</div>`;
   }).join('');
-  const missed = (n.best?.history ?? []).flatMap((h) => h.missed ?? []).length;
+  const missed = (n.best?.history ?? []).flatMap((h) => (h.missed ?? []).filter((x) => !/short/i.test(x.kind))).length;
   const score = all.length ? `<div class="track" style="margin-top:0"><div class="stats"><div class="stat"><b>${all.length}</b><span>trades</span></div><div class="stat"><b>${Math.round((won / all.length) * 100)}%</b><span>won</span></div><div class="stat">${plain(avg)}<span>avg per trade</span></div></div>
     ${fwd ? `<p class="note" style="margin:8px 2px 4px"><b>Forward test — live vs research</b>${missed ? ` · ${missed} pick${missed > 1 ? 's' : ''} not filled (opened outside the limit)` : ''}</p>${fwd}<p class="note" style="margin:8px 2px 4px"><b>Last trades</b></p>` : ''}
     ${all.slice(-12).reverse().map((x) => `<div class="track-row"><span>${esc(x.d.slice(5))} · <b>${esc(x.symbol)}</b> <span style="color:var(--muted)">${x.kind}</span></span>${plain(x.result)}</div>`).join('')}
@@ -273,7 +273,7 @@ function renderNews() {
   el.innerHTML = answerBox(n, today, l) +
     (bad ? `<details class="more fold"><summary>⛔ Bad news (${(l?.badNews ?? []).length + (p?.bad ?? []).filter((s) => !liveBad.has(s)).length}) · sell if you hold one ${CHEVRON}</summary>${box(bad)}</details>` : '') +
     section('📊', 'Scorecard', 'Every TODAY’S BUY and BUY NOW trade so far, after charges.', score, 'No finished trades yet.') +
-    `<details class="more fold"><summary>📘 How to trade on Groww — full guide (buy &amp; short) ${CHEVRON}</summary>${buyGuide()}${shortGuide(null, false)}</details>` +
+    `<details class="more fold"><summary>📘 How to trade on Groww — full guide ${CHEVRON}</summary>${buyGuide()}</details>` +
     watchOnly(n, today, { live, open, at930, gapRows, panic, good, p, g, pr }) +
     (when ? `<p class="note" style="text-align:center">Live data updated ${esc(when)}${p?.mode === 'keyword' ? ' · rough keyword reading (no Claude key)' : ''}</p>` : '');
 }
@@ -343,7 +343,7 @@ function answerBox(n, today, l) {
   const b = n.best?.date === today ? n.best : null, f = n.final?.date === today ? n.final : null;
   // the newer of the two records wins (best gets the real opening prices at ~9:13)
   const src = b?.levelsSent ? b : f ?? b;
-  const picks = src?.picks ?? [], shorts = src?.shorts ?? [];
+  const picks = src?.picks ?? [], shorts = []; // Dec 9 2026: buy signals only
   const cancelled = b?.cancelled ?? [], avoided = b?.avoided ?? [];
   const liveTrades = l?.trades ?? [];
   const closed = now >= 15 * 60 + 30;
