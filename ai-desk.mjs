@@ -190,7 +190,7 @@ const PickSchema = z.object({
   picks: z.array(z.object({
     symbol: z.string(), confidence: z.number().int().describe('1-10'), reason: z.string().describe('why it should rise TODAY, under 30 words'),
     stop_pct: z.number().describe('stop-loss below the buy price, in %, 1.5-5'), target_pct: z.number().describe('target above the buy price, in %, 2-10'),
-  })).describe('0-3 buys, best first'),
+  })).describe('1-3 buys, best first - never empty'),
 });
 const system = `You are the head analyst of a small Indian intraday trading desk (NSE cash market, BUY side only, no shorts).
 Every morning at 9:05 you get a shortlist of stocks with their recent chart written as numbers, today's pre-open price, NSE filings and news. You pick the 1-3 stocks most likely to CLOSE TODAY clearly ABOVE their opening price (the trader buys in the pre-open at about the pre-open price, sells at the target, the stop, or 3:20 pm).
@@ -202,7 +202,7 @@ What this desk's own research on 2021-2026 NSE data found (use it, but judge eac
 - Stocks near a lower or upper circuit are dangerous (excluded already).
 - When the whole market opens weak and breadth is poor, most buys lose: be choosier, smaller.
 Think like a professional: catalyst first (why would buyers come TODAY?), then the chart (trend, volume, where it closed, delivery), then the risk.
-Pick at most 3. Confidence 1-10 must be honest: 8+ only for a clear catalyst + supportive chart + supportive market. If nothing is worth buying, return an empty list - a bad pick costs real money.
+ALWAYS pick at least 1 stock (the user wants a pick every trading day) and at most 3. On a weak day pick only the single least risky one and give it a low confidence. Confidence 1-10 must be honest: 8+ only for a clear catalyst + supportive chart + supportive market; 4-6 = small size; 1-3 = tiny size. Prefer tighter stops on low-confidence picks.
 Learn from your journal: repeat what worked, stop doing what failed.`;
 const user = `TODAY ${today}. Market pre-open (median stock): ${pct(marketGap)}. Breadth: ${Math.round(breadth * 100)}% of liquid stocks above their 20-day average. Median liquid stock over the last 5 days: ${pct(mkt5)}.
 
@@ -239,7 +239,7 @@ await save(desk);
 const all = desk.history.flatMap((h) => h.picks).filter((p) => p.result != null);
 const record = all.length ? `\n\nAI Desk record: ${all.length} trades, ${all.filter((p) => p.result > 0).length} won, avg ${pct(all.reduce((s, p) => s + p.result, 0) / all.length, 2)} a trade after charges.` : '\n\nAI Desk is new: judge it after about 20 trades.';
 if (picks.length) {
-  const block = (p, i) => `${i + 1}. ${p.symbol} - confidence ${p.confidence}/10${p.confidence <= 6 ? ' (small size)' : ''}\n   ${p.reason}\n   Pre-open ₹${p.iep} (${pct(p.gap)}). BUY limit ₹${p.limit} NOW (Intraday)\n   SELL: target ₹${p.targetPrice} (+${(p.target * 100).toFixed(1)}%) or stop ₹${p.stopPrice} (-${(p.stop * 100).toFixed(1)}%), else at 3:20 pm`;
+  const block = (p, i) => `${i + 1}. ${p.symbol} - confidence ${p.confidence}/10${p.confidence <= 3 ? ' (TINY size - weak day)' : p.confidence <= 6 ? ' (small size)' : ''}\n   ${p.reason}\n   Pre-open ₹${p.iep} (${pct(p.gap)}). BUY limit ₹${p.limit} NOW (Intraday)\n   SELL: target ₹${p.targetPrice} (+${(p.target * 100).toFixed(1)}%) or stop ₹${p.stopPrice} (-${(p.stop * 100).toFixed(1)}%), else at 3:20 pm`;
   await notify(`AI DESK: BUY ${picks.map((p) => p.symbol).join(', ')} (place before 9:08)`,
     `${picks.map(block).join('\n\n')}\n\nMarket: ${out.market_view}\nLearned: ${out.lessons}\n\nNot filled by 9:15? Cancel - never chase. Levels are from the pre-open price; keep the same % from your real buy price.${record}`, 'high', 'robot');
 } else {
