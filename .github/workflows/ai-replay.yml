@@ -1,0 +1,39 @@
+name: AI DESK REPLAY (one-off test, Jul-Dec 2026, ~Rs 30-50 of Claude)
+on:
+  workflow_dispatch:
+    inputs:
+      max_usd:
+        description: "Stop if the Claude bill passes this many dollars"
+        default: '0.6'
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: node research/64-ai-replay.mjs run
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          MAX_USD: ${{ github.event.inputs.max_usd }}
+      - name: Save the report to branch ai-replay
+        if: always()
+        run: |
+          [ -f data/ai-replay-report.txt ] || exit 0
+          cp data/ai-replay-report.txt /tmp/report.txt
+          git config user.name "radar-bot"; git config user.email "radar-bot@users.noreply.github.com"
+          git fetch origin ai-replay || true
+          git checkout -B ai-replay
+          git rm -rq --cached . >/dev/null
+          cp /tmp/report.txt ai-replay-report.txt
+          git add -f ai-replay-report.txt
+          git commit -qm "AI Desk replay report $(date -u +%F)"
+          git push -f origin ai-replay
+          cat ai-replay-report.txt | tail -25 >> $GITHUB_STEP_SUMMARY
