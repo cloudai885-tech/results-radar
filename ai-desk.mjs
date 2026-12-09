@@ -16,7 +16,7 @@
 //   AI_TEST=1                   like DRY but sends the message to the phone marked TEST
 import Anthropic from '@anthropic-ai/sdk';
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
-import { fetchCached, preOpen, announcements, holidays, etfList, priceBands, buyLimit, toTick } from './src/sources.mjs';
+import { fetchCached, preOpen, announcements, holidays, etfList, priceBands, seriesToday, buyLimit, toTick } from './src/sources.mjs';
 import { categorise } from './research/categories.mjs';
 import { publishNews } from './src/app-publish.mjs';
 import { PickSchema, system } from './src/ai-desk-prompt.mjs';
@@ -50,6 +50,8 @@ const prevDay = (iso) => { let d = new Date(iso + 'T00:00:00Z'); do d = new Date
 
 let desk = (await appRow()).news?.aidesk ?? {};
 desk.history ??= [];
+// AI_SCORE_TEST=SYMBOL,limit (dry runs only): pretend that stock was yesterday's pick, to test the scoring step
+if (DRY && process.env.AI_SCORE_TEST) { const [symbol, limit] = process.env.AI_SCORE_TEST.split(','); desk = { history: [], date: prevDay(today), scored: false, picks: [{ symbol, limit: +limit, stop: 0.03, target: 0.07, confidence: 5, gap: -0.03, tested: 1 }] }; }
 
 // ---- 1. score the last picks (5-minute candles): bought at the official open only if it opened at or below the limit ----
 async function bars5(symbol, iso) {
@@ -60,24 +62,36 @@ async function bars5(symbol, iso) {
   const q = r.indicators.quote[0];
   return r.timestamp.map((t, i) => { const d = new Date((t + 19800) * 1000); return { hhmm: d.getUTCHours() * 100 + d.getUTCMinutes(), o: q.open[i], h: q.high[i], l: q.low[i], c: q.close[i] }; }).filter((b) => b.o != null && b.c != null);
 }
+// NSE's own daily file for a day: official open/close per stock (Yahoo prices can be split/dividend adjusted, so the
+// fill check uses NSE's open and Yahoo's 5-minute bars are rescaled to NSE's close)
+async function nseDayFile(iso) {
+  const [y, m, d] = iso.split('-');
+  const csv = await fetchCached(`https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_${d}${m}${y}.csv`, { ttlHours: 1e7, attempts: 2 }).catch(() => null);
+  if (!csv?.startsWith('SYMBOL')) return null;
+  const lines = csv.trim().split(/\r?\n/), head = lines[0].split(',').map((x) => x.trim()), c = (k) => head.indexOf(k), out = new Map();
+  for (const line of lines.slice(1)) { const p = line.split(',').map((x) => x.trim()); if (p[c('SERIES')] === 'EQ' || p[c('SERIES')] === 'BE') out.set(p[c('SYMBOL')], { o: +p[c('OPEN_PRICE')], c: +p[c('CLOSE_PRICE')] }); }
+  return out;
+}
 if (desk.date && desk.date < today && !desk.scored && desk.picks?.length) {
-  const lines = [];
+  const lines = [], nse = await nseDayFile(desk.date);
   for (const p of desk.picks) {
-    const bars = await bars5(p.symbol, desk.date);
-    if (!bars?.length || bars[0].hhmm !== 915) continue;
-    const open = bars[0].o; // Yahoo's 9:15 candle opens at the auction price (rescaled moves only matter as %)
+    let bars = await bars5(p.symbol, desk.date);
+    if (!bars?.length || bars[0].hhmm !== 915) { p.how = 'no price data'; lines.push(`${p.symbol}: no price data - not scored`); continue; }
+    const official = nse?.get(p.symbol);
+    if (official?.c > 0) { const sc = official.c / bars.filter((x) => x.hhmm <= 1525).at(-1).c; if (Math.abs(sc - 1) > 0.02) bars = bars.map((b) => ({ ...b, o: b.o * sc, h: b.h * sc, l: b.l * sc, c: b.c * sc })); }
+    const open = official?.o > 0 ? official.o : bars[0].o; // NSE's official opening (auction) price
     if (open > p.limit * 1.0005) { Object.assign(p, { filled: false }); lines.push(`${p.symbol}: opened ₹${open.toFixed(2)} above your limit ₹${p.limit} - not bought`); continue; }
     let ret = null, how = '3:20 pm';
     for (const b of bars.filter((x) => x.hhmm <= 1515)) {
-      if (b.l <= open * (1 - p.stop)) { ret = Math.min(b.o, open * (1 - p.stop)) / open - 1; how = 'stop loss'; break; }
+      if (b.l <= open * (1 - p.stop)) { ret = Math.min(b.o, open * (1 - p.stop)) / open - 1; how = 'stop loss'; break; } // stop checked first in a bar (conservative)
       if (b.h >= open * (1 + p.target)) { ret = p.target; how = 'target hit'; break; }
     }
     if (ret == null) ret = bars.filter((x) => x.hhmm <= 1515).at(-1).c / open - 1;
     Object.assign(p, { filled: true, result: ret - RULE.cost, how });
-    lines.push(`${p.symbol}: bought at the open, ${how} -> ${pct(p.result, 2)}`);
+    lines.push(`${p.symbol}: bought ₹${open.toFixed(2)} at the open, ${how} -> ${pct(p.result, 2)}`);
   }
   desk.scored = true;
-  desk.history.push({ date: desk.date, picks: desk.picks.map(({ symbol, confidence, reason, gap, filled, result, how }) => ({ symbol, confidence, reason, gap, filled, result, how })) });
+  desk.history.push({ date: desk.date, picks: desk.picks.map(({ symbol, tested, tag, confidence, reason, gap, filled, result, how }) => ({ symbol, tested, tag, confidence, reason, gap, filled, result, how })) });
   desk.history = desk.history.slice(-120);
   const all = desk.history.flatMap((h) => h.picks).filter((p) => p.result != null);
   if (lines.length) await notify(`AI Desk yesterday: ${desk.picks.filter((p) => p.result != null).map((p) => `${p.symbol} ${pct(p.result)}`).join(', ') || 'none filled'}`,
@@ -85,7 +99,11 @@ if (desk.date && desk.date < today && !desk.scored && desk.picks?.length) {
   await save(desk);
 }
 if (!DRY && desk.date === today && desk.sent) { console.log('AI Desk already sent today.'); process.exit(0); }
-if (!DRY && secs() > 9 * 3600 + 7 * 60) { console.log('Too late for pre-open today.'); process.exit(0); }
+if (!DRY && secs() > 9 * 3600 + 7 * 60) {
+  // GitHub started the job too late (its timers can run an hour late) and nothing went out today: say so, don't stay silent
+  if (secs() < 15 * 3600 + 30 * 60) await notify('AI Desk: no picks today (started too late)', 'GitHub started the morning job after 9:07, too late for the pre-open. No AI Desk picks today - do not buy late.', 'default', 'warning');
+  console.log('Too late for pre-open today.'); process.exit(0);
+}
 
 // ---- 2. the last 60 sessions of NSE daily files (cached between runs) = each stock's chart ----
 const hist = new Map(); // symbol -> [{ o,h,l,c,pc,cr,dl, ser }] newest first
@@ -109,6 +127,11 @@ for (let iso = prevDay(today), n = 0, got = 0; got < RULE.days && n < RULE.days 
 }
 log(`chart history: ${hist.size} stocks`);
 const bands = await priceBands().catch(() => new Map());
+// TODAY's series: NSE can move a stock to T2T (series BE) overnight - then it cannot be sold the same day (Nov 18 2026:
+// the user got stuck holding HFCL). Yesterday's file would still say EQ, so check today's list too.
+const serToday = await seriesToday().catch(() => null);
+if (!serToday) log('WARNING: today\'s NSE series list not read - only yesterday\'s series is checked');
+const intradayOk = (s) => latestSeries?.get(s) === 'EQ' && (!serToday || serToday.get(s)?.has('EQ'));
 
 // a stock's chart and trend, in numbers Claude can read (all from data known before 9:15)
 function profile(s) {
@@ -147,7 +170,7 @@ const mkt5 = median(liquidProfiles.map(([, p]) => p.ret5).filter(Number.isFinite
 const ok = [];
 for (const [s, q] of pre) {
   const p = profile(s), g = gapOf(s);
-  if (!p || g == null || etfs.has(s) || latestSeries?.get(s) !== 'EQ' || p.cr20 < RULE.minCr || !(q.prevClose >= RULE.minPrice)) continue;
+  if (!p || g == null || etfs.has(s) || !intradayOk(s) || p.cr20 < RULE.minCr || !(q.prevClose >= RULE.minPrice)) continue;
   const band = bands.get(s);
   if (band != null && (1 - q.prevClose * (1 - band) / q.iep < RULE.room || q.prevClose * (1 + band) / q.iep - 1 < RULE.room)) continue; // near a circuit: can lock, can't exit
   ok.push({ s, g, p, q, news: filingsOf.get(s) ?? [] });
@@ -166,7 +189,7 @@ const tested = (() => {
   const pool = [];
   for (const [s, q] of pre) {
     const p = profile(s), g = gapOf(s);
-    if (!p || g == null || etfs.has(s) || latestSeries?.get(s) !== 'EQ' || p.cr20 < 1 || !(q.prevClose >= 1) || !p.fb || p.ret1 <= -0.08) continue;
+    if (!p || g == null || etfs.has(s) || !intradayOk(s) || p.cr20 < 1 || !(q.prevClose >= 1) || !p.fb || p.ret1 <= -0.08) continue;
     if ((filingsOf.get(s) ?? []).some((t) => BAD.has(t.split(':')[0]))) continue; // fresh bad news
     const band = bands.get(s);
     if (band != null && 1 - q.prevClose * (1 - band) / q.iep < RULE.room) continue; // 3%+ room above the lower circuit
@@ -226,19 +249,21 @@ if (!client) log('No Claude key - tested ladder only');
 const t0 = Date.now();
 const res = !client ? null : await Promise.race([
   client.messages.parse({ model: MODEL, max_tokens: 6000, output_config: { effort: 'medium', format: zodOutputFormat(PickSchema) }, system, messages: [{ role: 'user', content: user }] }),
-  sleep(70000).then(() => null),
+  sleep(DRY ? 70000 : Math.max(15000, Math.min(45000, (9 * 3600 + 6 * 60 + 45 - secs()) * 1000))).then(() => null),
 ]).catch((e) => { log(`Claude error: ${e.message}`); return null; });
 const out = res?.parsed_output;
 log(`Claude answered in ${((Date.now() - t0) / 1000).toFixed(0)} s, tokens in ${res?.usage?.input_tokens ?? '?'} out ${res?.usage?.output_tokens ?? '?'}`);
 if (!out) log('Claude gave no answer - using the tested ladder only');
 
 // ---- 5. check Claude's answer, set levels, send ----
+// Claude may write 'SWIGGY.NS', 'NSE:SWIGGY' or '#1 SWIGGY': keep only the NSE symbol
+const sym = (v) => String(v ?? '').toUpperCase().replace(/^#?d+s+/, '').replace(/^NSE[:s]+/, '').replace(/.(NS|NSE|BO)$/, '').trim();
 const picks = [];
 const fallback = tested.map((x) => ({ symbol: x.s, confidence: x.tier.n === 1 ? 6 : x.tier.n === 2 ? 5 : 3, reason: `${x.tier.note.split(':')[0]}: fell hard this week, opening ${pct(x.g)} again - tested bounce setup` }));
 let answer = out?.picks ?? [];
-if (!answer.some((c) => pick.has(String(c.symbol).toUpperCase().trim()))) answer = fallback; // Claude gave nothing usable: the tested ladder still gives a pick
+if (!answer.some((c) => pick.has(sym(c.symbol)))) answer = fallback; // Claude gave nothing usable: the tested ladder still gives a pick
 for (const c of answer) {
-  const x = pick.get(String(c.symbol).toUpperCase().trim());
+  const x = pick.get(sym(c.symbol));
   if (!x || picks.some((p) => p.symbol === x.s) || picks.length >= RULE.maxPicks) continue; // only stocks we gave it
   let stop = Math.min(0.05, Math.max(0.015, (+c.stop_pct || 3) / 100)), target = Math.min(0.1, Math.max(0.02, (+c.target_pct || 5) / 100));
   if (x.tier) ({ stop, target } = x.tier); // tested setups keep their tested levels
