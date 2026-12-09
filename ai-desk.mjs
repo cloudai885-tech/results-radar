@@ -118,7 +118,7 @@ function profile(s) {
   const avg = (k) => h.slice(0, k).reduce((t, x) => t + x.c, 0) / Math.min(k, h.length);
   const hi = Math.max(...h.map((x) => x.h)), lo = Math.min(...h.map((x) => x.l)), c0 = h[0].c;
   const ret = (k) => (h[k] ? c0 / h[k].c - 1 : null);
-  return { cr20, dl20, c0, hi, lo, ret1: c0 / h[0].pc - 1, ret5: ret(5), ret20: ret(20), ret60: ret(h.length - 1), vsAvg20: c0 / avg(20) - 1, vsAvg50: c0 / avg(50) - 1, volY: h[0].cr / (cr20 || 1), bigFalls: h.slice(0, 6).filter((x) => x.c / x.pc - 1 <= -0.045).length };
+  return { cr20, dl20, c0, hi, lo, ret1: c0 / h[0].pc - 1, ret5: ret(5), ret20: ret(20), ret60: ret(h.length - 1), vsAvg20: c0 / avg(20) - 1, vsAvg50: c0 / avg(50) - 1, volY: h[0].cr / (cr20 || 1), bigFalls: h.slice(0, 6).filter((x) => x.c / x.pc - 1 <= -0.045).length, fb: h.slice(1, 6).some((x) => x.c / x.pc - 1 <= -0.045) };
 }
 function chartText(s, h) {
   return h.slice(0, 10).map((x, i) => {
@@ -152,7 +152,35 @@ for (const [s, q] of pre) {
   if (band != null && (1 - q.prevClose * (1 - band) / q.iep < RULE.room || q.prevClose * (1 + band) / q.iep - 1 < RULE.room)) continue; // near a circuit: can lock, can't exit
   ok.push({ s, g, p, q, news: filingsOf.get(s) ?? [] });
 }
+// TESTED LADDER (research/65, 2021-Dec 2026, daily bars, stop first, 0.4% costs): a stock that had a big fall (-4.5%+) in
+// the 5 sessions before yesterday and opens down again. Take the strongest tier that has a stock today, top 3 by turnover.
+// Ladder T1 -> T2 -> T3: a pick on 92-98% of days, positive in every period (2021-22 +0.97%, 2023 +0.79%, 2024 +0.46%,
+// 2025 +0.53%, 2026 Jan-May +0.27%, Jun-Dec +0.43% a trade-day). Gap-UP / momentum fillers all lost - not used.
+const BAD = new Set(['result', 'legal', 'rating', 'fundraise']);
+const TIERS = [
+  { n: 1, lo: -0.0495, hi: -0.03, stop: 0.03, target: 0.07, note: 'tier 1 (opens -3..-5% after an earlier big fall): +1.0% a trade 2021-26' },
+  { n: 2, lo: -0.03, hi: -0.02, stop: 0.03, target: 0.07, note: 'tier 2 (opens -2..-3% after an earlier big fall): +0.5% a trade 2021-26' },
+  { n: 3, lo: -0.02, hi: -0.01, stop: 0.03, target: 0.05, note: 'tier 3 (opens -1..-2% after an earlier big fall): ~+0.1% a trade, used only when tiers 1-2 are empty' },
+];
+const tested = (() => {
+  const pool = [];
+  for (const [s, q] of pre) {
+    const p = profile(s), g = gapOf(s);
+    if (!p || g == null || etfs.has(s) || latestSeries?.get(s) !== 'EQ' || p.cr20 < 1 || !(q.prevClose >= 1) || !p.fb || p.ret1 <= -0.08) continue;
+    if ((filingsOf.get(s) ?? []).some((t) => BAD.has(t.split(':')[0]))) continue; // fresh bad news
+    const band = bands.get(s);
+    if (band != null && 1 - q.prevClose * (1 - band) / q.iep < RULE.room) continue; // 3%+ room above the lower circuit
+    pool.push({ s, g, p, q, news: filingsOf.get(s) ?? [] });
+  }
+  for (const t of TIERS) {
+    const a = pool.filter((x) => x.g > t.lo && x.g <= t.hi).sort((a, b) => b.p.cr20 - a.p.cr20).slice(0, RULE.maxPicks);
+    if (a.length) return a.map((x) => ({ ...x, tier: t }));
+  }
+  return [];
+})();
+log(`tested ladder: ${tested.map((x) => `${x.s} (tier ${x.tier.n}, ${pct(x.g)})`).join(', ') || 'none today'}`);
 const pick = new Map();
+for (const x of tested) pick.set(x.s, { ...x, tag: `TESTED SETUP - ${x.tier.note}` });
 const take = (arr, n, tag) => { let k = 0; for (const x of arr) { if (k >= n || pick.size >= RULE.shortlist) break; if (!pick.has(x.s)) { pick.set(x.s, { ...x, tag }); k++; } } };
 const byCr = (a, b) => b.p.cr20 - a.p.cr20;
 const routine = /^(general|agm|other|board meeting|trading window|newspaper)/i;
@@ -194,34 +222,40 @@ ${list.map(card).join('\n\n')}`;
 if (process.env.AI_PRINT) console.log(`--- prompt: ${system.length + user.length} chars (~${Math.round((system.length + user.length) / 3.5)} tokens) ---
 ${user.slice(0, 2500)}`);
 const client = process.env.ANTHROPIC_API_KEY ? new Anthropic() : null;
-if (!client) { await notify('AI Desk: no Claude key', 'ANTHROPIC_API_KEY is missing - no AI picks today.', 'default', 'warning'); process.exit(0); }
+if (!client) log('No Claude key - tested ladder only');
 const t0 = Date.now();
-const res = await Promise.race([
+const res = !client ? null : await Promise.race([
   client.messages.parse({ model: MODEL, max_tokens: 6000, output_config: { effort: 'medium', format: zodOutputFormat(PickSchema) }, system, messages: [{ role: 'user', content: user }] }),
   sleep(70000).then(() => null),
 ]).catch((e) => { log(`Claude error: ${e.message}`); return null; });
 const out = res?.parsed_output;
 log(`Claude answered in ${((Date.now() - t0) / 1000).toFixed(0)} s, tokens in ${res?.usage?.input_tokens ?? '?'} out ${res?.usage?.output_tokens ?? '?'}`);
-if (!out) { await notify('AI Desk: no answer', 'Claude did not answer in time - no AI picks today.', 'default', 'warning'); process.exit(0); }
+if (!out) log('Claude gave no answer - using the tested ladder only');
 
 // ---- 5. check Claude's answer, set levels, send ----
 const picks = [];
-for (const c of out.picks ?? []) {
+const fallback = tested.map((x) => ({ symbol: x.s, confidence: x.tier.n === 1 ? 6 : x.tier.n === 2 ? 5 : 3, reason: `${x.tier.note.split(':')[0]}: fell hard this week, opening ${pct(x.g)} again - tested bounce setup` }));
+let answer = out?.picks ?? [];
+if (!answer.some((c) => pick.has(String(c.symbol).toUpperCase().trim()))) answer = fallback; // Claude gave nothing usable: the tested ladder still gives a pick
+for (const c of answer) {
   const x = pick.get(String(c.symbol).toUpperCase().trim());
   if (!x || picks.some((p) => p.symbol === x.s) || picks.length >= RULE.maxPicks) continue; // only stocks we gave it
-  const stop = Math.min(0.05, Math.max(0.015, (+c.stop_pct || 3) / 100)), target = Math.min(0.1, Math.max(0.02, (+c.target_pct || 5) / 100));
-  const limit = buyLimit(x.q.iep, x.q.prevClose, bands.get(x.s), 0.005); // 0.5% above the pre-open price, never above the circuit
-  picks.push({ symbol: x.s, confidence: Math.max(1, Math.min(10, Math.round(+c.confidence || 5))), reason: c.reason, tag: x.tag, gap: x.g, iep: x.q.iep, limit, stop, target,
+  let stop = Math.min(0.05, Math.max(0.015, (+c.stop_pct || 3) / 100)), target = Math.min(0.1, Math.max(0.02, (+c.target_pct || 5) / 100));
+  if (x.tier) ({ stop, target } = x.tier); // tested setups keep their tested levels
+  let limit = buyLimit(x.q.iep, x.q.prevClose, bands.get(x.s), 0.005);
+  if (x.tier) limit = Math.min(limit, toTick(x.q.prevClose * 0.99, 'floor')); // stay inside the tested range (opens -1% or lower)
+  // 0.5% above the pre-open price, never above the circuit
+  picks.push({ symbol: x.s, tested: x.tier?.n ?? null, confidence: Math.max(1, Math.min(10, Math.round(+c.confidence || 5))), reason: c.reason, tag: x.tag, gap: x.g, iep: x.q.iep, limit, stop, target,
     stopPrice: toTick(x.q.iep * (1 - stop)), targetPrice: toTick(x.q.iep * (1 + target)) });
 }
-desk = { ...desk, date: today, sent: true, scored: false, picks, marketGap, breadth, marketView: out.market_view, lessons: out.lessons, shortlist: list.map((x) => x.s), generated: new Date().toISOString() };
+desk = { ...desk, date: today, sent: true, scored: false, picks, marketGap, breadth, marketView: out?.market_view ?? 'Claude did not answer - tested ladder pick', lessons: out?.lessons ?? '', shortlist: list.map((x) => x.s), generated: new Date().toISOString() };
 await save(desk);
 const all = desk.history.flatMap((h) => h.picks).filter((p) => p.result != null);
 const record = all.length ? `\n\nAI Desk record: ${all.length} trades, ${all.filter((p) => p.result > 0).length} won, avg ${pct(all.reduce((s, p) => s + p.result, 0) / all.length, 2)} a trade after charges.` : '\n\nAI Desk is new: judge it after about 20 trades.';
 if (picks.length) {
-  const block = (p, i) => `${i + 1}. ${p.symbol} - confidence ${p.confidence}/10${p.confidence <= 3 ? ' (TINY size - weak day)' : p.confidence <= 6 ? ' (small size)' : ''}\n   ${p.reason}\n   Pre-open ₹${p.iep} (${pct(p.gap)}). BUY limit ₹${p.limit} NOW (Intraday)\n   SELL: target ₹${p.targetPrice} (+${(p.target * 100).toFixed(1)}%) or stop ₹${p.stopPrice} (-${(p.stop * 100).toFixed(1)}%), else at 3:20 pm`;
+  const block = (p, i) => `${i + 1}. ${p.symbol} - confidence ${p.confidence}/10${p.tested ? ` · TESTED tier ${p.tested}` : ''}${p.confidence <= 3 ? ' (TINY size - weak day)' : p.confidence <= 6 ? ' (small size)' : ''}\n   ${p.reason}\n   Pre-open ₹${p.iep} (${pct(p.gap)}). BUY limit ₹${p.limit} NOW (Intraday)\n   SELL: target ₹${p.targetPrice} (+${(p.target * 100).toFixed(1)}%) or stop ₹${p.stopPrice} (-${(p.stop * 100).toFixed(1)}%), else at 3:20 pm`;
   await notify(`AI DESK: BUY ${picks.map((p) => p.symbol).join(', ')} (place before 9:08)`,
-    `${picks.map(block).join('\n\n')}\n\nMarket: ${out.market_view}\nLearned: ${out.lessons}\n\nNot filled by 9:15? Cancel - never chase. Levels are from the pre-open price; keep the same % from your real buy price.${record}`, 'high', 'robot');
+    `${picks.map(block).join('\n\n')}\n\nMarket: ${desk.marketView}\nLearned: ${desk.lessons}\n\nNot filled by 9:15? Cancel - never chase. Levels are from the pre-open price; keep the same % from your real buy price.${record}`, 'high', 'robot');
 } else {
-  await notify('AI DESK: no buy today', `Claude looked at ${list.length} stocks and found nothing worth the risk.\nMarket: ${out.market_view}\nLearned: ${out.lessons}${record}`, 'default', 'robot');
+  await notify('AI DESK: no buy today', `Claude looked at ${list.length} stocks; nothing worth the risk and no tested setup today (rare: ~2-8% of days).\nMarket: ${desk.marketView}\nLearned: ${desk.lessons}${record}`, 'default', 'robot');
 }

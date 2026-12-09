@@ -14,7 +14,7 @@
 import fs from 'node:fs';
 
 const MODE = process.argv[2];
-const OUT = new URL('../data/ai-replay-days.json', import.meta.url);
+const OUT = new URL(process.env.OUT_FILE ?? '../data/ai-replay-days.json', import.meta.url);
 const REPORT = new URL('../data/ai-replay-report.txt', import.meta.url);
 const pct = (v, d = 1) => (Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${(v * 100).toFixed(d)}%` : '?');
 const median = (a) => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)] ?? 0; };
@@ -51,6 +51,12 @@ if (MODE === 'prep') {
   function isoD(d) { return d.toISOString().slice(0, 10); }
   const newsBy = new Map(); for (const a of news) { if (!a.time) continue; (newsBy.get(a.symbol) ?? newsBy.set(a.symbol, []).get(a.symbol)).push(a); }
   const anon = (t) => String(t ?? '').replace(/\s+/g, ' ').replace(/^[^.]*?\b(Limited|Ltd\.?)\s+has\s+/i, 'The company has ').replace(/\b[A-Z][A-Za-z&.]*(\s+[A-Z][A-Za-z&.]*)*\s+(Limited|Ltd\.?)\b/g, 'the company').slice(0, 160);
+  const BAD = new Set(['result', 'legal', 'rating', 'fundraise']);
+  const TIERS = [
+    { n: 1, lo: -0.0495, hi: -0.03, stop: 0.03, target: 0.07, note: 'tier 1 (opens -3..-5% after an earlier big fall): +1.0% a trade 2021-26' },
+    { n: 2, lo: -0.03, hi: -0.02, stop: 0.03, target: 0.07, note: 'tier 2 (opens -2..-3% after an earlier big fall): +0.5% a trade 2021-26' },
+    { n: 3, lo: -0.02, hi: -0.01, stop: 0.03, target: 0.05, note: 'tier 3 (opens -1..-2% after an earlier big fall): ~+0.1% a trade, used only when tiers 1-2 are empty' },
+  ];
   const routine = /^(general|agm|other|board meeting|trading window|newspaper|meeting)/i;
 
   const days = [];
@@ -64,24 +70,30 @@ if (MODE === 'prep') {
       if (h.length < 25 || rows[k - 1][0] !== i - 1) continue;
       const cr20 = median(h.slice(0, 20).map((x) => x.cr)), avg = (n) => h.slice(0, n).reduce((t, x) => t + x.c, 0) / Math.min(n, h.length);
       const c0 = h[0].c, hi = Math.max(...h.map((x) => x.h)), lo = Math.min(...h.map((x) => x.l));
-      prof.set(s, { h, today: rows[k], cr20, c0, hi, lo, ret1: c0 / h[0].pc - 1, ret5: h[5] ? c0 / h[5].c - 1 : null, ret20: h[20] ? c0 / h[20].c - 1 : null, ret60: c0 / h.at(-1).c - 1, vsAvg20: c0 / avg(20) - 1, vsAvg50: c0 / avg(50) - 1, volY: h[0].cr / (cr20 || 1), bigFalls: h.slice(0, 6).filter((x) => x.c / x.pc - 1 <= -0.045).length });
+      prof.set(s, { h, today: rows[k], cr20, c0, hi, lo, ret1: c0 / h[0].pc - 1, ret5: h[5] ? c0 / h[5].c - 1 : null, ret20: h[20] ? c0 / h[20].c - 1 : null, ret60: c0 / h.at(-1).c - 1, vsAvg20: c0 / avg(20) - 1, vsAvg50: c0 / avg(50) - 1, volY: h[0].cr / (cr20 || 1), bigFalls: h.slice(0, 6).filter((x) => x.c / x.pc - 1 <= -0.045).length, fb: h.slice(1, 6).some((x) => x.c / x.pc - 1 <= -0.045) });
     }
     const liquid = [...prof.values()].filter((p) => p.cr20 >= 5);
     const gaps = [...prof.values()].filter((p) => p.cr20 >= 2).map((p) => p.today[2] / p.today[1] - 1).filter((g) => g !== 0);
     const marketGap = median(gaps), breadth = liquid.filter((p) => p.vsAvg20 > 0).length / (liquid.length || 1), mkt5 = median(liquid.map((p) => p.ret5).filter(Number.isFinite));
     // filings since yesterday 15:30 until today 9:00
     const from = `${D[i - 1]} 15:30`, to = `${D[i]} 09:00`;
-    const ok = [];
+    // only the filing type, NSE's subject line and any rupee amount: free texts name the company ("Oswal Pumps secures...")
+    const amount = (t) => (/(Rs\.?|INR|₹)\s?[\d,.]+\s*(crores?|cr|lakhs?|million|billion|mn|bn)/i.exec(String(t ?? ''))?.[0] ?? '');
+    const newsOf = (s) => (newsBy.get(s) ?? []).filter((a) => a.time > from && a.time < to).map((a) => `${a.cat}: ${String(a.desc ?? '').slice(0, 90)}${amount(a.text) ? ` (${amount(a.text)})` : ''}`);
+    const ok = [], pool = [];
     for (const [s, p] of prof) {
       const t = p.today, g = t[2] / t[1] - 1, band = BANDS.get(s);
+      const lowRoom = band == null ? Infinity : 1 - t[1] * (1 - band) / t[2];
+      // tested ladder pool (same as ai-desk.mjs): Rs 1 cr+, Rs 1+, earlier big fall, no 8%+ crash yesterday, no bad news
+      if (p.cr20 >= 1 && t[1] >= 1 && p.fb && p.ret1 > -0.08 && lowRoom >= 0.03) { const nw = newsOf(s); if (!nw.some((x) => BAD.has(x.split(':')[0]))) pool.push({ s, g, p, news: nw }); }
       if (p.cr20 < 3 || !(t[1] >= 10)) continue;
-      if (band != null && (1 - t[1] * (1 - band) / t[2] < 0.03 || t[1] * (1 + band) / t[2] - 1 < 0.03)) continue;
-      // only the filing type, NSE's subject line and any rupee amount: free texts name the company ("Oswal Pumps secures...")
-      const amount = (t) => (/(Rs.?|INR|₹)s?[d,.]+s*(crores?|cr|lakhs?|million|billion|mn|bn)/i.exec(String(t ?? ''))?.[0] ?? '');
-      const nw = (newsBy.get(s) ?? []).filter((a) => a.time > from && a.time < to).map((a) => `${a.cat}: ${String(a.desc ?? '').slice(0, 90)}${amount(a.text) ? ` (${amount(a.text)})` : ''}`);
-      ok.push({ s, g, p, news: nw });
+      if (band != null && (lowRoom < 0.03 || t[1] * (1 + band) / t[2] - 1 < 0.03)) continue;
+      ok.push({ s, g, p, news: newsOf(s) });
     }
+    let tested = [];
+    for (const tr of TIERS) { const a = pool.filter((x) => x.g > tr.lo && x.g <= tr.hi).sort((a, b) => b.p.cr20 - a.p.cr20).slice(0, 3); if (a.length) { tested = a.map((x) => ({ ...x, tier: tr })); break; } }
     const pick = new Map();
+    for (const x of tested) pick.set(x.s, { ...x, tag: `TESTED SETUP - ${x.tier.note}` });
     const take = (arr, n, tag) => { let k = 0; for (const x of arr) { if (k >= n || pick.size >= 30) break; if (!pick.has(x.s)) { pick.set(x.s, { ...x, tag }); k++; } } };
     const byCr = (a, b) => b.p.cr20 - a.p.cr20;
     take(ok.filter((x) => x.news.some((t) => !routine.test(t)) && Math.abs(x.g) >= 0.01).sort(byCr), 8, 'overnight filing + moving in pre-open');
@@ -102,11 +114,12 @@ if (MODE === 'prep') {
   NSE filings since yesterday: ${x.news.slice(0, 3).join(' || ') || 'none'}
   news headlines (7 days): (not available)`;
       const t = p.today;
-      // hide the name and dates inside filing texts too (Claude must not recognise the stock or the day)
-      const hidden = card.replace(new RegExp(`\b${x.s.replace(/[.*+?^${}()|[]\]/g, '\      return { code, symbol: x.s, tag: x.tag, gap: x.g, bar: { o: t[2], h: t[3], l: t[4], c: t[5] }, card };')}\b`, 'gi'), 'the company')
-        .replace(/(d{1,2}(st|nd|rd|th)?s+)?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*.?s*(d{1,2}(st|nd|rd|th)?,?s*)?d{4}/gi, 'recently')
-        .replace(/d{1,2}[-/.]d{1,2}[-/.]d{2,4}/g, 'recently').replace(/(FYs?d{2,4}(-d{2})?|Q[1-4]s?FYs?d{2,4}(-d{2})?)/gi, 'the latest quarter');
-      return { code, symbol: x.s, tag: x.tag, gap: x.g, bar: { o: t[2], h: t[3], l: t[4], c: t[5] }, card: hidden };
+      // hide the name and dates (Claude must not recognise the stock or the day)
+      const esc = x.s.replace(/[.*+?^${}()|[\]\\]/g, (m) => '\\' + m);
+      const hidden = card.replace(new RegExp(`\\b${esc}\\b`, 'gi'), 'the company')
+        .replace(/\b(\d{1,2}(st|nd|rd|th)?\s+)?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s*(\d{1,2}(st|nd|rd|th)?,?\s*)?\d{4}\b/gi, 'recently')
+        .replace(/\b\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\b/g, 'recently').replace(/\b(FY\s?\d{2,4}(-\d{2})?|Q[1-4]\s?FY\s?\d{2,4}(-\d{2})?)\b/gi, 'the latest quarter');
+      return { code, symbol: x.s, tag: x.tag, gap: x.g, tier: x.tier ? { n: x.tier.n, stop: x.tier.stop, target: x.tier.target, note: x.tier.note } : null, bar: { o: t[2], h: t[3], l: t[4], c: t[5] }, card: hidden };
     });
     days.push({ n: days.length + 1, date: D[i], weekday: new Date(D[i] + 'T00:00:00Z').toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' }), marketGap, breadth, mkt5, stocks });
     if (days.length % 20 === 0) console.log(`${D[i]}: ${days.length} days ready (${stocks.length} stocks today)`);
@@ -125,7 +138,7 @@ if (MODE === 'run') {
   // MOCK=1: no Claude call - picks the first 2 stocks with confidence 5 (only to check this script end to end, free)
   const client = process.env.MOCK ? { messages: { parse: async ({ messages }) => { const codes = [...messages[0].content.matchAll(/ (S\d\d) \(shortlisted/g)].map((m) => m[1]); return { parsed_output: { picks: codes.slice(0, 2).map((c) => ({ symbol: c, confidence: 5, reason: 'mock', stop_pct: 3, target_pct: 5 })) }, usage: { input_tokens: 12000, output_tokens: 2500 } }; } } } : new Anthropic();
   const MAX_USD = +(process.env.MAX_USD ?? 0.6), PRICE_IN = 0.1 / 1e6, PRICE_OUT = 0.5 / 1e6; // Haiku 5.5
-  let usd = 0;
+  let usd = 0, fallbacks = 0;
   const score = (b, stop, target) => (b.l <= b.o * (1 - stop) ? -stop : b.h >= b.o * (1 + target) ? target : b.c / b.o - 1) - COST;
   const history = [], lines = [];
   const L = (...a) => { const t = a.join(' '); console.log(t); lines.push(t); };
@@ -144,12 +157,16 @@ ${d.stocks.map((s) => s.card).join('\n\n')}`;
     for (let t = 0; t < 3 && !res; t++) res = await client.messages.parse({ model: 'claude-haiku-5-5', max_tokens: 6000, output_config: { effort: 'medium', format: zodOutputFormat(PickSchema) }, system, messages: [{ role: 'user', content: user }] }).catch((e) => { console.log(`day ${d.n} try ${t + 1}: ${e.message}`); return null; });
     usd += (res?.usage?.input_tokens ?? 0) * PRICE_IN + (res?.usage?.output_tokens ?? 0) * PRICE_OUT;
     const picks = [];
-    for (const c of res?.parsed_output?.picks ?? []) {
+    let answer = res?.parsed_output?.picks ?? [];
+    const fallback = d.stocks.filter((x) => x.tier).map((x) => ({ symbol: x.code, confidence: x.tier.n === 1 ? 6 : x.tier.n === 2 ? 5 : 3, reason: 'tested ladder (Claude gave nothing usable)' }));
+    if (!answer.some((c) => d.stocks.some((x) => x.code === String(c.symbol).toUpperCase().trim()))) { answer = fallback; fallbacks++; }
+    for (const c of answer) {
       const s = d.stocks.find((x) => x.code === String(c.symbol).toUpperCase().trim());
       if (!s || picks.some((p) => p.code === s.code) || picks.length >= 3) continue;
-      const stop = Math.min(0.05, Math.max(0.015, (+c.stop_pct || 3) / 100)), target = Math.min(0.1, Math.max(0.02, (+c.target_pct || 5) / 100));
+      let stop = Math.min(0.05, Math.max(0.015, (+c.stop_pct || 3) / 100)), target = Math.min(0.1, Math.max(0.02, (+c.target_pct || 5) / 100));
+      if (s.tier) ({ stop, target } = s.tier); // tested setups keep their tested levels (as live)
       const r = score(s.bar, stop, target);
-      picks.push({ n: d.n, date: d.date, code: s.code, symbol: s.symbol, tag: s.tag, gap: s.gap, confidence: Math.round(+c.confidence || 5), reason: c.reason, result: r,
+      picks.push({ n: d.n, date: d.date, code: s.code, symbol: s.symbol, tag: s.tag, tested: s.tier?.n ?? null, gap: s.gap, confidence: Math.round(+c.confidence || 5), reason: c.reason, result: r,
         how: s.bar.l <= s.bar.o * (1 - stop) ? 'stop loss' : s.bar.h >= s.bar.o * (1 + target) ? 'target hit' : 'closed at 3:20' });
     }
     history.push(...picks);
@@ -172,7 +189,9 @@ ${d.stocks.map((s) => s.card).join('\n\n')}`;
   L(`Same shortlist, 3 random stocks a day (200 tries): median ${pct(rnd[100], 2)} a day, best try ${pct(rnd[199], 2)}, worst ${pct(rnd[0], 2)}`);
   for (const [lab, f] of [['confidence 7-10', (p) => p.confidence >= 7], ['confidence 4-6', (p) => p.confidence >= 4 && p.confidence <= 6], ['confidence 1-3', (p) => p.confidence <= 3]]) { const a = history.filter(f); L(`  ${lab}: ${a.length} trades, ${a.length ? Math.round(a.filter((p) => p.result > 0).length / a.length * 100) : 0}% won, avg ${pct(avg(a.map((p) => p.result)), 2)}`); }
   for (const m of [...new Set(history.map((p) => p.date.slice(0, 7)))]) { const a = history.filter((p) => p.date.startsWith(m)); L(`  ${m}: ${a.length} trades, avg ${pct(avg(a.map((p) => p.result)), 2)}, won ${Math.round(a.filter((p) => p.result > 0).length / a.length * 100)}%`); }
-  const tags = [...new Set(history.map((p) => p.tag))]; for (const t of tags) { const a = history.filter((p) => p.tag === t); L(`  picked from "${t}": ${a.length} trades, avg ${pct(avg(a.map((p) => p.result)), 2)}`); }
+  L(`Days with at least one pick: ${new Set(history.map((p) => p.n)).size} of ${done.length}; Claude gave nothing usable on ${fallbacks} days (ladder used)`);
+  for (const [lab, f] of [['TESTED ladder picks', (p) => p.tested], ["Claude's own (non-tested) picks", (p) => !p.tested]]) { const a = history.filter(f); L(`  ${lab}: ${a.length} trades, ${a.length ? Math.round(a.filter((p) => p.result > 0).length / a.length * 100) : 0}% won, avg ${pct(avg(a.map((p) => p.result)), 2)}`); }
+  const tags = [...new Set(history.map((p) => p.tag.startsWith('TESTED') ? p.tag.slice(0, 22) : p.tag))]; for (const t of tags) { const a = history.filter((p) => (p.tag.startsWith('TESTED') ? p.tag.slice(0, 22) : p.tag) === t); L(`  picked from "${t}": ${a.length} trades, avg ${pct(avg(a.map((p) => p.result)), 2)}`); }
   let eq = 1, peak = 1, dd = 0; for (const d of done) { if (d.ai == null) continue; eq *= 1 + d.ai; peak = Math.max(peak, eq); dd = Math.min(dd, eq / peak - 1); }
   L(`Whole period, all money in each day's picks: ${pct(eq - 1)} total, worst drop ${pct(dd)}. Claude cost: $${usd.toFixed(3)} (~Rs ${Math.round(usd * 88)})`);
   L('Caveats: daily bars with the stop checked first (conservative); bought exactly at the open; no news headlines in the replay (live has them).');
