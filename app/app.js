@@ -270,12 +270,27 @@ function renderNews() {
     ${all.slice(-12).reverse().map((x) => `<div class="track-row"><span>${esc(x.d.slice(5))} · <b>${esc(x.symbol)}</b> <span style="color:var(--muted)">${x.kind}</span></span>${plain(x.result)}</div>`).join('')}
     <p class="note">After charges. Judge each strategy after about 20 live trades: near its research number = real edge.</p></div>` : '';
   const when = n.updated ? new Date(n.updated).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' }) : null;
-  el.innerHTML = answerBox(n, today, l) +
+  el.innerHTML = answerBox(n, today, l) + aiDesk(n.aidesk, today) +
     (bad ? `<details class="more fold"><summary>⛔ Bad news (${(l?.badNews ?? []).length + (p?.bad ?? []).filter((s) => !liveBad.has(s)).length}) · sell if you hold one ${CHEVRON}</summary>${box(bad)}</details>` : '') +
     section('📊', 'Scorecard', 'Every TODAY’S BUY and BUY NOW trade so far, after charges.', score, 'No finished trades yet.') +
     `<details class="more fold"><summary>📘 How to trade on Groww — full guide ${CHEVRON}</summary>${buyGuide()}</details>` +
     watchOnly(n, today, { live, open, at930, gapRows, panic, good, p, g, pr }) +
     (when ? `<p class="note" style="text-align:center">Live data updated ${esc(when)}${p?.mode === 'keyword' ? ' · rough keyword reading (no Claude key)' : ''}</p>` : '');
+}
+
+// AI Desk (ai-desk.mjs): Claude's 1-3 buys of the morning + its live record
+function aiDesk(d, today) {
+  if (!d) return '';
+  const done = (d.history ?? []).flatMap((h) => h.picks.map((p) => ({ ...p, d: h.date }))).filter((p) => p.result != null);
+  const avg = done.length ? done.reduce((t, p) => t + p.result, 0) / done.length : null;
+  const rec = done.length ? `<div class="track-row"><span><b>Record</b> · ${done.length} trades · ${Math.round(done.filter((p) => p.result > 0).length / done.length * 100)}% won</span>${plain(avg)}</div>` +
+    done.slice(-6).reverse().map((p) => `<div class="track-row"><span>${esc(p.d.slice(5))} · <b>${esc(p.symbol)}</b> <span style="color:var(--muted)">conf ${p.confidence} · ${esc(p.how)}</span></span>${plain(p.result)}</div>`).join('') : '<p class="note">New: judge it after about 20 trades.</p>';
+  const isToday = d.date === today;
+  const picks = isToday ? (d.picks ?? []).map((p) => `<div class="pick"><div class="pick-head"><b>${esc(p.symbol)}</b><span>confidence ${p.confidence}/10</span></div>
+      <p class="why">${esc(p.reason)}</p>
+      <p>Buy limit <b>${rs(p.limit)}</b> (pre-open ${rs(p.iep)}, ${esc(pct(p.gap))}) · target <b>${rs(p.targetPrice)}</b> · stop <b>${rs(p.stopPrice)}</b> · else sell 3:20 pm</p></div>`).join('') : '';
+  const head = isToday ? (d.picks?.length ? `🤖 AI Desk: BUY ${d.picks.map((p) => esc(p.symbol)).join(' + ')}` : '🤖 AI Desk: no buy today') : '🤖 AI Desk (picks come at ~9:06)';
+  return `<details class="more fold"${isToday && d.picks?.length ? ' open' : ''}><summary>${head} ${CHEVRON}</summary>${picks}${isToday && d.marketView ? `<p class="note">Market: ${esc(d.marketView)}<br>Learned: ${esc(d.lessons ?? '')}</p>` : ''}<div class="track">${rec}</div></details>`;
 }
 
 // ---- Step-by-step guides (Groww). x = today's pick for real numbers, or null for an example ----

@@ -1,0 +1,44 @@
+name: AI DESK (9:06 am, Claude picks 1-3 buys from ~30 shortlisted stocks)
+on:
+  schedule:
+    # GitHub timers can run very late, so start early; the job waits inside until ~9:05.
+    - cron: '30 1 * * 1-5' # 7:00 am India time
+    - cron: '0 2 * * 1-5'  # 7:30 am
+    - cron: '30 2 * * 1-5' # 8:00 am
+    - cron: '45 2 * * 1-5' # 8:15 am
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Test now: run on today's pre-open data, send to phone marked TEST"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ai-desk-${{ github.event_name }}
+  cancel-in-progress: false # a later start waits, sees today's message was sent, and stops
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Keep NSE daily files between runs
+        uses: actions/cache@v4
+        with:
+          path: data/cache
+          key: ai-desk-cache-${{ github.run_id }}
+          restore-keys: |
+            ai-desk-cache-
+            nse-cache-
+      - run: node ai-desk.mjs
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AI_TEST: ${{ github.event.inputs.test == 'true' && '1' || '' }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
