@@ -14,7 +14,7 @@ on:
         default: true
 
 concurrency:
-  group: best-pick-${{ github.event_name }} # a manual test never waits behind the morning run
+  group: best-pick-${{ github.event.inputs.test == 'true' && 'test' || 'live' }} # a manual test never waits; cron-job.org (test=false) and GitHub timers share one queue
   cancel-in-progress: false # a later start waits, sees today's message was sent, and stops
 
 jobs:

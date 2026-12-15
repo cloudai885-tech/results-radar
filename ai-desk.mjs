@@ -101,7 +101,13 @@ if (desk.date && desk.date < today && !desk.scored && desk.picks?.length) {
 if (!DRY && desk.date === today && desk.sent) { console.log('AI Desk already sent today.'); process.exit(0); }
 if (!DRY && secs() > 9 * 3600 + 7 * 60) {
   // GitHub started the job too late (its timers can run an hour late) and nothing went out today: say so, don't stay silent
-  if (secs() < 15 * 3600 + 30 * 60) await notify('AI Desk: no picks today (started too late)', 'GitHub started the morning job after 9:07, too late for the pre-open. No AI Desk picks today - do not buy late.', 'default', 'warning');
+  // At ANY hour (Dec 14 2026: GitHub started it at 9:46 pm and the old "before 3:30 pm" rule kept the phone silent).
+  // Once a day only: morning-check.mjs and the other late starts share the news.missed flag.
+  const news = (await appRow()).news ?? {};
+  if (news.missed !== today) {
+    await notify('AI Desk: no picks today (started too late)', `GitHub started the morning job at ${ist().toISOString().slice(11, 16)}, after 9:07 - too late for the pre-open. No AI Desk picks today - do not buy late.`, 'default', 'warning');
+    await publishNews('missed', today);
+  }
   console.log('Too late for pre-open today.'); process.exit(0);
 }
 

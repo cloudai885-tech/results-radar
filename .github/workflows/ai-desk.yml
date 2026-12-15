@@ -14,7 +14,7 @@ on:
         default: true
 
 concurrency:
-  group: ai-desk-${{ github.event_name }}
+  group: ai-desk-${{ github.event.inputs.test == 'true' && 'test' || 'live' }} # cron-job.org (test=false) and GitHub timers share one queue: no double message
   cancel-in-progress: false # a later start waits, sees today's message was sent, and stops
 
 jobs:

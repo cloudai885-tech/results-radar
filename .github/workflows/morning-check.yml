@@ -1,0 +1,27 @@
+name: Morning check (9:12 am, alerts the phone if the morning picks did not go out)
+on:
+  schedule:
+    # backup only - GitHub timers can be hours late; cron-job.org starts this at 9:12 am
+    - cron: '42 3 * * 1-5' # 9:12 am India time
+    - cron: '0 4 * * 1-5'  # 9:30 am
+  workflow_dispatch:
+
+concurrency:
+  group: morning-check
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: node morning-check.mjs
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
