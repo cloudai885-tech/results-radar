@@ -1,0 +1,38 @@
+name: Morning relay (keeps awake overnight, starts AI DESK + TODAY'S BUY at 8:38 am sharp)
+on:
+  schedule:
+    # GitHub timers can be hours late or skipped, so many starts are spread out; only one relay runs at a time and
+    # it chains itself until 8:38 am. Times are UTC (IST = UTC + 5:30), Sun-Thu evenings + Mon-Fri small hours.
+    - cron: '0 10 * * 0-4'  # 3:30 pm IST
+    - cron: '0 13 * * 0-4'  # 6:30 pm
+    - cron: '0 16 * * 0-4'  # 9:30 pm
+    - cron: '0 19 * * 0-4'  # 0:30 am
+    - cron: '0 22 * * 0-4'  # 3:30 am
+    - cron: '0 1 * * 1-5'   # 6:30 am
+    - cron: '0 2 * * 1-5'   # 7:30 am
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write # to start the morning jobs and the next relay
+
+concurrency:
+  group: morning-relay
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: node morning-relay.mjs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
